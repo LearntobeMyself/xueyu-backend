@@ -1,0 +1,285 @@
+# ============================================================
+# 学屿 —— 本地测试环境编排（依赖全部跑在本地 Docker，不依赖云端服务器）
+#
+# 与仓库根目录的 docker-compose.yml（服务器部署版）的区别：
+#   1. 那份引用 ./xueyu_backend、./xueyu_ml、./xueyu_frontend，是服务器上「仓库父目录」的布局；
+#      本地仓库就是后端本身，ML 在兄弟目录 ../xueyu_ml，前端不在本地，故单独一份。
+#   2. 那份把 MySQL/Redis 指向云端 YOUR_SERVER_IP，Kafka 广播地址写死公网 IP；
+#      本文件全部走容器内网络，本机即完整闭环。
+#
+# 使用方式（在仓库根目录执行）：
+#   1. 构建后端 jar：  .\mvnw.cmd clean package -DskipTests
+#   2. 启动全部服务：  docker compose -f docker-compose.local.yml up -d --build
+#   3. 查看状态：      docker compose -f docker-compose.local.yml ps
+#   4. 看日志：        docker compose -f docker-compose.local.yml logs -f xueyu-backend
+#   5. 停止：          docker compose -f docker-compose.local.yml down
+#      连同数据卷一起清空：docker compose -f docker-compose.local.yml down -v
+#
+# 访问入口：
+#   - 后端 API：    http://localhost:8080/api
+#   - Swagger：     http://localhost:8080/api/swagger-ui.html
+#                    （knife4j 未在 pom.xml 引入，/api/doc.html 不可用）
+#   - 健康检查：    http://localhost:8080/api/actuator/health
+#   - Kafka UI：    http://localhost:8081
+#   - MySQL：       localhost:3306  xueyu_db / change_me
+#   - Redis：       localhost:6379  （无密码）
+#   - Kafka：       localhost:9092  （容器内为 kafka:9093）
+#
+# 测试账号（由 test.sql 写入，密码统一 12345678）：
+#   普通用户 2024091204005 / 2024091204006 / 2024091204009
+#   管理员   2024091204007（管理员）、2024091204008（超级管理员）
+# ============================================================
+
+services:
+  # ==================== MySQL ====================
+  mysql:
+    image: mysql:8.0
+    container_name: xueyu-local-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      # 必须与 MySQL 8.0 建表默认排序规则一致（utf8mb4_0900_ai_ci）。
+      # 若设为 utf8mb4_general_ci，会与表列排序规则冲突，导致存储过程
+      # （update_points_ranking / update_partner_points_ranking）内部字符串比较报
+      # "Illegal mix of collations" 错误。
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+    environment:
+      TZ: Asia/Shanghai
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change_me}
+      MYSQL_DATABASE: xueyu_db
+      MYSQL_USER: xueyu_db
+      MYSQL_PASSWORD: ${XUEYU_DB_PASSWORD:-change_me}
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./data/local/mysql:/var/lib/mysql
+      # 仅数据目录为空（首次启动）时按文件名顺序执行：建表 -> 测试数据
+      - ./src/main/resources/sql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./src/main/resources/sql/test.sql:/docker-entrypoint-initdb.d/02-test.sql:ro
+    networks:
+      - xueyu-local-network
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+
+  # ==================== Redis ====================
+  redis:
+    image: redis:7-alpine
+    container_name: xueyu-local-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./data/local/redis:/data
+    networks:
+      - xueyu-local-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ==================== ZooKeeper ====================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: xueyu-local-zookeeper
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "2181:2181"
+    volumes:
+      - ./data/local/zookeeper/data:/var/lib/zookeeper/data
+      - ./data/local/zookeeper/log:/var/lib/zookeeper/log
+    networks:
+      - xueyu-local-network
+    healthcheck:
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ==================== Kafka ====================
+  # 双监听：容器之间走 kafka:9093，宿主机工具走 localhost:9092
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: xueyu-local-kafka
+    restart: unless-stopped
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "9092:9092"
+      - "9093:9093"
+    environment:
+      TZ: Asia/Shanghai
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9093,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9093,PLAINTEXT_HOST://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: "-Xmx512M -Xms256M"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - ./data/local/kafka/data:/var/lib/kafka/data
+    networks:
+      - xueyu-local-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9093"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ==================== Kafka UI ====================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: xueyu-local-kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"
+    environment:
+      TZ: Asia/Shanghai
+      KAFKA_CLUSTERS_0_NAME: xueyu-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9093
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      DYNAMIC_CONFIG_ENABLED: "true"
+    networks:
+      - xueyu-local-network
+
+  # ==================== Topic 初始化 ====================
+  kafka-init:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: xueyu-local-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: >
+      bash -c '
+        echo "创建学屿全部 Kafka Topic（Java <-> Python ML）...";
+        for t in seat-recommend-request seat-recommend-result \
+                 todo-suggestion-request todo-suggestion-result \
+                 ai-assistant-request ai-assistant-result \
+                 ml-noshow-score-request ml-noshow-score-result; do
+          kafka-topics --create --if-not-exists --bootstrap-server kafka:9093 \
+            --replication-factor 1 --partitions 1 --topic $$t;
+        done;
+        echo "创建完成，当前 Topic 列表：";
+        kafka-topics --list --bootstrap-server kafka:9093;
+      '
+    networks:
+      - xueyu-local-network
+
+  # ==================== 后端服务 ====================
+  # 前置条件：先在仓库根目录执行 .\mvnw.cmd clean package -DskipTests 生成 jar
+  # 说明：根目录的 Dockerfile 是服务器部署版，它从构建上下文根目录取 jar
+  #       （服务器上部署脚本会把 jar 放到 xueyu_backend/ 根）。本地 jar 在 target/ 下，
+  #       这里用 dockerfile_inline 等价改写，避免往仓库根目录拷 79MB 的 jar。
+  xueyu-backend:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM eclipse-temurin:21-jre-alpine
+        WORKDIR /app
+        RUN addgroup -S xueyu && adduser -S xueyu -G xueyu
+        COPY target/xueyu-0.0.1-SNAPSHOT.jar app.jar
+        COPY uploads/ /app/uploads/
+        RUN chown -R xueyu:xueyu /app
+        EXPOSE 8080
+        USER xueyu
+        ENTRYPOINT ["java", "-jar", "-Djava.security.egd=file:/dev/./urandom", "app.jar"]
+    container_name: xueyu-local-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/xueyu_db?useUnicode=true&characterEncoding=utf-8&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai
+      SPRING_DATASOURCE_USERNAME: xueyu_db
+      SPRING_DATASOURCE_PASSWORD: ${XUEYU_DB_PASSWORD:-change_me}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9093
+      JWT_SECRET: ${XUEYU_JWT_SECRET:-change_me_to_a_long_random_jwt_secret_at_least_32_bytes}
+      # 本地保留 Swagger，方便逐接口核对文档
+      SPRINGDOC_API_DOCS_ENABLED: "true"
+      SPRINGDOC_SWAGGER_UI_ENABLED: "true"
+      # 本地前端来源白名单
+      CORS_ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8080
+      # 预约创建后向 ML 发爽约打分，本地开启以便验证 ML 链路
+      XUEYU_APPOINTMENT_NO_SHOW_SCORE_ENABLED: "true"
+    volumes:
+      - ./logs/local/backend:/app/logs
+      - ./uploads:/app/uploads
+    networks:
+      - xueyu-local-network
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/api/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 90s
+
+  # ==================== ML 服务 ====================
+  # 源码在兄弟目录 ../xueyu_ml（不属于本仓库）
+  xueyu-ml:
+    build:
+      context: ../xueyu_ml
+      dockerfile: Dockerfile
+    container_name: xueyu-local-ml
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      TZ: Asia/Shanghai
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9093
+      MYSQL_HOST: mysql
+      MYSQL_PORT: "3306"
+      MYSQL_USER: xueyu_db
+      MYSQL_PASSWORD: ${XUEYU_DB_PASSWORD:-change_me}
+      MYSQL_DATABASE: xueyu_db
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      # MIMO_API_KEY 不在此设置：留空会覆盖 config.py 内置默认值，导致大模型调用失败
+    volumes:
+      - ./logs/local/ml:/app/logs
+    networks:
+      - xueyu-local-network
+
+networks:
+  xueyu-local-network:
+    driver: bridge
+    name: xueyu-local-network

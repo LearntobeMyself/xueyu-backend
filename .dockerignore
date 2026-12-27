@@ -1,0 +1,11 @@
+# 本地 Docker 构建上下文排除项
+# 目的：不把本地数据库数据目录、Git 历史、日志打进构建上下文
+# （data/ 里是 MySQL 数据文件，传输慢且可能被占用导致构建失败）
+data/
+logs/
+.git/
+.github/
+.idea/
+.cursor/
+docs/
+scripts/

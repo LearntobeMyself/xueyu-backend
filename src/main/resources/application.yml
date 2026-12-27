@@ -1,0 +1,263 @@
+spring:
+  application:
+    name: xueyu
+
+  # 数据库连接配置 (MySQL)
+  #TODO 这里需可以替换为本地自己的数据库地址、用户名和密码
+  datasource:
+    url: jdbc:mysql://${server.remote-ip}:3306/xueyu_db?useUnicode=true&characterEncoding=utf-8&useSSL=false&serverTimezone=Asia/Shanghai
+    username: xueyu_db
+    password: ${DB_PASSWORD:change_me}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    
+    # HikariCP 连接池配置 (Spring Boot 3 默认)
+    hikari:
+      connection-timeout: 30000
+      maximum-pool-size: 20
+      minimum-idle: 5
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      connection-test-query: SELECT 1
+
+  # Redis 配置
+  # 本地开发默认连本机 Redis（Memurai 127.0.0.1:6379，无密码）
+  # 服务器部署时由 docker-compose 的 SPRING_DATA_REDIS_HOST 环境变量覆盖，无需改这里
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: 6379
+      password:
+      database: 0
+      timeout: 5000
+
+  # Kafka 配置（用于与 Python ML 服务通信）
+  kafka:
+    # Kafka 服务器地址（自动使用 server.remote-ip）
+    bootstrap-servers: ${server.remote-ip}:9092
+    
+    # Producer 配置
+    producer:
+      acks: all
+      retries: 3
+      batch-size: 16384
+      linger-ms: 5
+      compression-type: none
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+    
+    # Consumer 配置
+    consumer:
+      group-id: xueyu-java-backend
+      auto-offset-reset: earliest
+      max-poll-records: 100
+      fetch-min-size: 1
+      fetch-max-wait: 500
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    
+    # 监听器配置
+    listener:
+      concurrency: 1  # 单线程处理，避免并发问题
+      ack-mode: manual_immediate
+
+  # 虚拟线程配置 (Spring Boot 3 统一配置)
+  threads:
+    virtual:
+      enabled: true
+
+# TODO 这里可以替换为服务器ip外网地址
+# ==================== 服务器配置（只需修改这里）====================
+# 使用说明：
+#   1. 修改 remote-ip 后，Kafka 会自动使用新 IP
+#   2. MySQL 和 Redis 固定使用 localhost（本地开发）
+#   3. 部署时根据实际情况调整
+# ===================================================================
+server:
+  # 远程服务器 IP 地址（以后Kafka、MySQL 等共用）
+  remote-ip: ${SERVER_REMOTE_IP:localhost}
+  
+  port: 8080
+  servlet:
+    context-path: /api  # 统一前缀
+
+  # Tomcat 配置 (适用于高并发)
+  tomcat:
+    threads:
+      max: 200
+      min-spare: 20
+    max-connections: 10000
+    connection-timeout: 20000
+    keep-alive-timeout: 30000
+
+  
+
+# MyBatis Plus 配置
+mybatis-plus:
+  # Mapper 接口扫描路径
+  mapper-locations: classpath*:mapper/**/*.xml
+  
+  # 实体类包扫描
+  type-aliases-package: org.example.xueyu.model.entity
+  
+  # 全局配置
+  global-config:
+    db-config:
+      # 下划线转驼峰命名
+      table-underline: true
+      column-underline: true
+      
+      # ID 生成策略
+      id-type: ASSIGN_ID
+      
+      # 逻辑删除配置
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+  
+  # 配置映射
+  configuration:
+    # 开启驼峰命名映射
+    map-underscore-to-camel-case: true
+    
+    # 日志配置
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    
+    # 缓存配置
+    cache-enabled: true
+
+# JWT 配置
+jwt:
+  # 请通过 JWT_SECRET 环境变量提供至少 32 字节的随机密钥。
+  # 下方默认值仅用于本地演示，部署前必须覆盖。
+  secret: ${JWT_SECRET:change_me_to_a_long_random_jwt_secret_at_least_32_bytes}
+
+  # Token 过期时间 (7200秒 = 2小时)
+  expiration: 7200
+
+  # 刷新令牌过期时间 (604800秒 = 7天)
+  refresh-expiration: 604800
+  
+  # Token 前缀
+  token-prefix: "Bearer "
+  
+  # Token 请求头
+  header: Authorization
+
+# Python 机器学习服务配置
+#python:
+#  service:
+#    # Python 服务地址 (用于机器学习接口调用)
+#    base-url: http://localhost:5000
+#
+#    # 超时配置
+#    connect-timeout: 5000
+#    read-timeout: 30000
+#
+#    # 重试配置
+#    max-retries: 3
+#    retry-backoff: 1000
+
+# 日志配置
+logging:
+  level:
+    org.example.xueyu: DEBUG
+    org.springframework.security: INFO
+    org.springframework.web: INFO
+    com.baomidou.mybatisplus: INFO
+  
+  # 日志文件输出
+#  file:
+#    name: logs/xueyu.log
+  
+  # 日志格式
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+    file: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+
+# 应用特定配置
+xueyu:
+  # 浏览器跨域来源白名单，逗号分隔。生产用 CORS_ALLOWED_ORIGINS 覆盖，不能写成 *
+  cors:
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+
+  # 预约系统配置
+  appointment:
+    # 最大并发预约数
+    max-concurrent: 1000
+    
+    # 预约超时时间 (分钟)
+    timeout-minutes: 30
+    
+    # 重试次数
+    retry-count: 3
+
+    # 预约提交成功后是否向 ML 发送爽约打分。压测时设为 false，避免向云端 Kafka 发送测试消息。
+    no-show-score-enabled: ${XUEYU_APPOINTMENT_NO_SHOW_SCORE_ENABLED:true}
+
+    # 扫描过期未签到预约的间隔（毫秒）
+    no-show-scan-ms: 60000
+
+  # 创建预约的最低信用分。低于该值返回 403。
+  credit:
+    reservation-min-score: ${XUEYU_CREDIT_RESERVATION_MIN_SCORE:60}
+
+  ai:
+    task-timeout-minutes: 5
+    action-ttl-seconds: 300
+
+# 健康检查只返回总体状态，不暴露数据库、Redis 等组件详情
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+
+# ========== Knife4j/Swagger 配置 ==========
+springdoc:
+  # 本地默认开启。生产将 SPRINGDOC_API_DOCS_ENABLED 和 SPRINGDOC_SWAGGER_UI_ENABLED 设为 false。
+  api-docs:
+    enabled: ${SPRINGDOC_API_DOCS_ENABLED:true}
+    path: /v3/api-docs
+  swagger-ui:
+    enabled: ${SPRINGDOC_SWAGGER_UI_ENABLED:true}
+    path: /swagger-ui.html
+    operations-sorter: alpha
+    tags-sorter: alpha
+
+  # 包扫描路径（确认你的 Controller 在这个包下）
+  packages-to-scan: org.example.xueyu.controller
+
+  # 路径匹配（不要重复加 /api，因为 context-path 已经加了）
+  # 如果要限定只扫描特定路径，用数组写法：
+  paths-to-match:
+    - /**           # 扫描所有路径
+
+  # 或者只扫描 admin 开头的：
+  # paths-to-match:
+  #   - /admin/**
+
+  show-actuator: false
+
+# Knife4j 增强配置
+knife4j:
+  enable: ${SPRINGDOC_API_DOCS_ENABLED:true}
+  setting:
+    language: zh-CN
+    enable-swagger-models: true
+    enable-document-manage: true
+    enable-host: false
+    enable-host-text: false
+    enable-footer: false
+    enable-footer-custom: true
+    footer-custom-content: Copyright © 2025 xueyu
+
+
+#Swagger UI 访问路径：http://localhost:8080/api/swagger-ui.html
+#OpenAPI JSON：       http://localhost:8080/api/v3/api-docs
+#注：/api/doc.html 需 knife4j 依赖，当前 pom.xml 未引入，故不可用
+
+
